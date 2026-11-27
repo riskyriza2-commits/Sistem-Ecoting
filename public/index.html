@@ -1,0 +1,551 @@
+/* =====================================================================
+ * ECO-TING : server backend (Node.js + Express + PostgreSQL)
+ *
+ * Persiapan:
+ *   1. npm init -y
+ *   2. npm install express pg jsonwebtoken cors dotenv
+ *   3. Jalankan ecoting.sql pada database PostgreSQL Anda
+ *   4. Buat file .env:
+ *        DATABASE_URL=postgres://user:password@localhost:5432/ecoting
+ *        JWT_SECRET=ganti-dengan-string-acak-panjang
+ *        PORT=3000
+ *        CORS_ORIGIN=http://localhost:3000
+ *        PGSSL=false            # isi true untuk Supabase / hosting cloud
+ *   5. node server.js
+ *
+ * Letakkan index.html (front-end) di folder ./public agar ikut disajikan.
+ * ===================================================================== */
+
+require("dotenv").config();
+const express = require("express");
+const cors = require("cors");
+const jwt = require("jsonwebtoken");
+const path = require("path");
+const { Pool, types } = require("pg");
+
+/* ---------- Konfigurasi ---------- */
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const ONGKIR = 3000; // sama dengan konstanta ONGKIR di front-end
+const JWT_TTL = "7d";
+const PROD = process.env.NODE_ENV === "production";
+
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL belum diatur di .env");
+  process.exit(1);
+}
+if (PROD && !process.env.JWT_SECRET) {
+  console.error("JWT_SECRET wajib diatur pada mode production");
+  process.exit(1);
+}
+const JWT_SECRET = process.env.JWT_SECRET || "dev-only-secret-ubah-di-production";
+
+// pg mengembalikan NUMERIC (1700) dan BIGINT (20) sebagai string; ubah ke angka
+types.setTypeParser(1700, (v) => (v === null ? null : parseFloat(v)));
+types.setTypeParser(20, (v) => (v === null ? null : parseInt(v, 10)));
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.PGSSL === "true" ? { rejectUnauthorized: false } : false,
+  max: 10,
+});
+pool.on("error", (e) => console.error("Pool error:", e.message));
+
+/* ---------- Util ---------- */
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+const q = (text, params) => pool.query(text, params);
+
+async function tx(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const out = await fn(client);
+    await client.query("COMMIT");
+    return out;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+const isEmail = (s) => typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+const str = (s, max = 200) => (typeof s === "string" ? s.trim().slice(0, max) : "");
+const posNum = (n) => {
+  const v = Number(n);
+  return Number.isFinite(v) && v > 0 ? v : null;
+};
+const ROLES = ["pengumpul", "pengepul"];
+const BANKS = ["BCA", "BRI", "BNI", "Mandiri", "GoPay", "OVO", "DANA", "ShopeePay"];
+
+function signToken(u) {
+  return jwt.sign({ id: u.id, role: u.role }, JWT_SECRET, { expiresIn: JWT_TTL });
+}
+
+// Pembatas laju sederhana (in-memory) untuk endpoint login/daftar
+function rateLimit({ windowMs, max }) {
+  const hits = new Map();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of hits) if (v.reset < now) hits.delete(k);
+  }, windowMs).unref();
+  return (req, res, next) => {
+    const key = req.ip;
+    const now = Date.now();
+    let h = hits.get(key);
+    if (!h || h.reset < now) h = { n: 0, reset: now + windowMs };
+    h.n++;
+    hits.set(key, h);
+    if (h.n > max) return next(new HttpError(429, "Terlalu banyak percobaan. Coba lagi nanti."));
+    next();
+  };
+}
+
+/* ---------- Middleware auth ---------- */
+function auth(role) {
+  return wrap(async (req, res, next) => {
+    const h = req.headers.authorization || "";
+    const token = h.startsWith("Bearer ") ? h.slice(7) : null;
+    if (!token) throw new HttpError(401, "Silakan masuk terlebih dahulu");
+    let payload;
+    try {
+      payload = jwt.verify(token, JWT_SECRET);
+    } catch {
+      throw new HttpError(401, "Sesi berakhir, silakan masuk lagi");
+    }
+    const { rows } = await q("select id, role from users where id = $1", [payload.id]);
+    if (!rows.length) throw new HttpError(401, "Akun tidak ditemukan");
+    if (role && rows[0].role !== role) throw new HttpError(403, "Akses ditolak untuk peran ini");
+    req.user = rows[0];
+    next();
+  });
+}
+
+const publicUser = `
+  id, nama, usaha, email, role, saldo, bank, rek, jarak_km`;
+
+/* ---------- App ---------- */
+const app = express();
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "100kb" }));
+app.use(
+  cors({
+    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : true,
+  })
+);
+app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/api/health", wrap(async (req, res) => {
+  await q("select 1");
+  res.json({ ok: true });
+}));
+
+/* =====================================================================
+ * AUTH
+ * ===================================================================== */
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 50 });
+
+app.post("/api/auth/register", authLimiter, wrap(async (req, res) => {
+  const nama = str(req.body.nama, 100);
+  const email = str(req.body.email, 150).toLowerCase();
+  const pass = typeof req.body.pass === "string" ? req.body.pass : "";
+  const role = req.body.role;
+  const bank = str(req.body.bank, 30);
+  const rek = str(req.body.rek, 30).replace(/[\s-]/g, "");
+  const usaha = str(req.body.usaha, 120);
+
+  if (!ROLES.includes(role)) throw new HttpError(400, "Peran tidak valid");
+  if (!nama || !isEmail(email) || pass.length < 6)
+    throw new HttpError(400, "Isi nama, email, dan sandi minimal 6 karakter");
+  if (role === "pengepul" && !usaha) throw new HttpError(400, "Isi nama usaha / bank sampah");
+  if (!BANKS.includes(bank)) throw new HttpError(400, "Bank / e-wallet tidak valid");
+  if (!/^\d{8,16}$/.test(rek)) throw new HttpError(400, "Nomor rekening harus 8–16 angka");
+
+  const user = await tx(async (c) => {
+    const jarak = role === "pengepul" ? +(0.5 + Math.random() * 2.5).toFixed(1) : null;
+    const ins = await c.query(
+      `insert into users (nama, usaha, email, pass_hash, role, bank, rek, jarak_km)
+       values ($1, $2, $3, crypt($4, gen_salt('bf')), $5, $6, $7, $8)
+       returning ${publicUser}`,
+      [nama, role === "pengepul" ? usaha : null, email, pass, role, bank, rek, jarak]
+    );
+    const u = ins.rows[0];
+    if (role === "pengepul") {
+      // harga awal = harga default tiap jenis (sama seperti front-end)
+      await c.query(
+        `insert into harga_pengepul (pengepul_id, jenis_id, harga)
+         select $1, id, harga_default from jenis_sampah where harga_default > 0`,
+        [u.id]
+      );
+    }
+    return u;
+  });
+
+  res.status(201).json({ token: signToken(user), user });
+}));
+
+app.post("/api/auth/login", authLimiter, wrap(async (req, res) => {
+  const email = str(req.body.email, 150).toLowerCase();
+  const pass = typeof req.body.pass === "string" ? req.body.pass : "";
+  const role = req.body.role;
+  if (!ROLES.includes(role)) throw new HttpError(400, "Peran tidak valid");
+
+  const { rows } = await q(
+    `select ${publicUser} from users
+     where email = $1 and role = $2 and pass_hash = crypt($3, pass_hash)`,
+    [email, role, pass]
+  );
+  if (!rows.length) throw new HttpError(401, "Email, kata sandi, atau peran tidak cocok");
+  res.json({ token: signToken(rows[0]), user: rows[0] });
+}));
+
+app.get("/api/me", auth(), wrap(async (req, res) => {
+  const { rows } = await q(`select ${publicUser} from users where id = $1`, [req.user.id]);
+  let harga = null;
+  if (req.user.role === "pengepul") {
+    const h = await q(
+      `select jenis_id, harga from harga_pengepul where pengepul_id = $1 and aktif`,
+      [req.user.id]
+    );
+    harga = h.rows;
+  }
+  res.json({ user: rows[0], harga });
+}));
+
+/* =====================================================================
+ * MASTER DATA & PENCARIAN PENGEPUL
+ * ===================================================================== */
+app.get("/api/jenis", wrap(async (req, res) => {
+  const { rows } = await q("select id, nama, harga_default, ikon from jenis_sampah order by id");
+  res.json({ jenis: rows, ongkir: ONGKIR });
+}));
+
+// GET /api/pengepul?jenis=2&urut=harga|jarak|rating
+app.get("/api/pengepul", auth("pengumpul"), wrap(async (req, res) => {
+  const jenis = req.query.jenis !== undefined && req.query.jenis !== "" ? parseInt(req.query.jenis, 10) : null;
+  let urut = ["jarak", "rating", "harga"].includes(req.query.urut) ? req.query.urut : "jarak";
+  if (jenis === null && urut === "harga") urut = "jarak";
+
+  const [pg, hg] = await Promise.all([
+    q(`select pengepul_id as id, usaha, jarak_km, rating, jumlah_rating from v_rating_pengepul`),
+    q(`select h.pengepul_id, h.jenis_id, h.harga
+       from harga_pengepul h where h.aktif`),
+  ]);
+
+  const byP = new Map();
+  hg.rows.forEach((r) => {
+    if (!byP.has(r.pengepul_id)) byP.set(r.pengepul_id, []);
+    byP.get(r.pengepul_id).push({ jenis_id: r.jenis_id, harga: r.harga });
+  });
+
+  let list = pg.rows
+    .map((p) => ({ ...p, harga: (byP.get(p.id) || []).sort((a, b) => a.jenis_id - b.jenis_id) }))
+    .filter((p) => (jenis === null ? true : p.harga.some((h) => h.jenis_id === jenis)));
+
+  const hargaJenis = (p) => (p.harga.find((h) => h.jenis_id === jenis) || { harga: 0 }).harga;
+  list.sort((a, b) =>
+    urut === "harga" ? hargaJenis(b) - hargaJenis(a)
+    : urut === "rating" ? b.rating - a.rating
+    : a.jarak_km - b.jarak_km
+  );
+  res.json({ pengepul: list });
+}));
+
+/* =====================================================================
+ * PENGEPUL : KELOLA HARGA
+ * ===================================================================== */
+// body: { harga: [3500, 0, 5000, 2000, 1500] }  -> 0 = tidak diterima
+app.put("/api/pengepul/harga", auth("pengepul"), wrap(async (req, res) => {
+  const arr = req.body.harga;
+  const { rows: jn } = await q("select id from jenis_sampah order by id");
+  if (!Array.isArray(arr) || arr.length !== jn.length)
+    throw new HttpError(400, "Daftar harga tidak valid");
+
+  const vals = arr.map((v) => Math.round(Number(v)));
+  if (vals.some((v) => !Number.isFinite(v) || v < 0)) throw new HttpError(400, "Harga tidak valid");
+
+  await tx(async (c) => {
+    for (let i = 0; i < jn.length; i++) {
+      if (vals[i] > 0) {
+        await c.query(
+          `insert into harga_pengepul (pengepul_id, jenis_id, harga, aktif)
+           values ($1, $2, $3, true)
+           on conflict (pengepul_id, jenis_id) do update set harga = excluded.harga, aktif = true`,
+          [req.user.id, jn[i].id, vals[i]]
+        );
+      } else {
+        await c.query(
+          `update harga_pengepul set aktif = false where pengepul_id = $1 and jenis_id = $2`,
+          [req.user.id, jn[i].id]
+        );
+      }
+    }
+  });
+  res.json({ ok: true, aktif: vals.filter((v) => v > 0).length });
+}));
+
+/* =====================================================================
+ * ORDER / SETORAN
+ * ===================================================================== */
+const orderSelect = `
+  select o.id, o.no_struk, o.pengumpul_id, o.pengepul_id,
+         coalesce(pg.nama, '-')                       as pengumpul_nama,
+         coalesce(pp.usaha, pp.nama, '-')             as pengepul_nama,
+         j.id as jenis_id, j.nama as jenis, j.ikon,
+         o.berat_est as berat, o.harga_per_kg, o.estimasi as est,
+         o.metode, o.alamat, o.ongkir, o.status,
+         o.berat_final as final, o.total, o.rating,
+         o.dibuat, o.selesai_pada
+  from orders o
+  join jenis_sampah j on j.id = o.jenis_id
+  join users pg on pg.id = o.pengumpul_id
+  join users pp on pp.id = o.pengepul_id`;
+
+// Ajukan setoran (banyak jenis sekaligus dalam satu transaksi)
+// body: { pengepul_id, items:[{jenis_id, berat}], metode:"Antar sendiri"|"Dijemput", alamat }
+app.post("/api/orders", auth("pengumpul"), wrap(async (req, res) => {
+  const { pengepul_id, items, metode } = req.body;
+  const alamat = str(req.body.alamat, 250);
+
+  if (typeof pengepul_id !== "string") throw new HttpError(400, "Pengepul belum dipilih");
+  if (!["Antar sendiri", "Dijemput"].includes(metode)) throw new HttpError(400, "Metode tidak valid");
+  if (!Array.isArray(items) || !items.length || items.length > 20)
+    throw new HttpError(400, "Isi berat minimal satu jenis sampah");
+  if (metode === "Dijemput" && !alamat) throw new HttpError(400, "Isi alamat penjemputan");
+
+  const clean = items.map((it) => ({ jenis: parseInt(it.jenis_id, 10), berat: posNum(it.berat) }));
+  if (clean.some((it) => !Number.isInteger(it.jenis) || !it.berat || it.berat > 100000))
+    throw new HttpError(400, "Data berat atau jenis sampah tidak valid");
+  if (new Set(clean.map((i) => i.jenis)).size !== clean.length)
+    throw new HttpError(400, "Jenis sampah tidak boleh duplikat");
+
+  const ids = await tx(async (c) => {
+    const pe = await c.query("select 1 from users where id = $1 and role = 'pengepul'", [pengepul_id]);
+    if (!pe.rowCount) throw new HttpError(404, "Pengepul tidak ditemukan");
+
+    const out = [];
+    for (let i = 0; i < clean.length; i++) {
+      // ongkir hanya dibebankan pada baris pertama (sama seperti front-end)
+      const ongkir = i === 0 && metode === "Dijemput" ? ONGKIR : 0;
+      const r = await c.query(
+        "select ajukan_setoran($1, $2, $3::smallint, $4, $5, $6, $7) as id",
+        [req.user.id, pengepul_id, clean[i].jenis, clean[i].berat, metode, alamat, ongkir]
+      );
+      out.push(r.rows[0].id);
+    }
+    return out;
+  });
+
+  res.status(201).json({ ok: true, jumlah: ids.length, ids });
+}));
+
+// Daftar order milik pengguna login (pengumpul: setoran; pengepul: pembelian)
+app.get("/api/orders", auth(), wrap(async (req, res) => {
+  const col = req.user.role === "pengumpul" ? "o.pengumpul_id" : "o.pengepul_id";
+  const status = ["Menunggu", "Selesai", "Ditolak"].includes(req.query.status) ? req.query.status : null;
+  const { rows } = await q(
+    `${orderSelect}
+     where ${col} = $1 ${status ? "and o.status = $2" : ""}
+     order by o.id desc`,
+    status ? [req.user.id, status] : [req.user.id]
+  );
+  res.json({ orders: rows });
+}));
+
+// Struk satu order (hanya untuk pihak yang terlibat)
+app.get("/api/orders/:id", auth(), wrap(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) throw new HttpError(400, "ID tidak valid");
+  const { rows } = await q(
+    `${orderSelect} where o.id = $1 and (o.pengumpul_id = $2 or o.pengepul_id = $2)`,
+    [id, req.user.id]
+  );
+  if (!rows.length) throw new HttpError(404, "Order tidak ditemukan");
+  res.json({ order: rows[0] });
+}));
+
+// Pengepul menerima setoran + mengisi berat hasil timbang
+app.post("/api/orders/:id/terima", auth("pengepul"), wrap(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const berat = posNum(req.body.berat_final);
+  if (!Number.isInteger(id)) throw new HttpError(400, "ID tidak valid");
+  if (!berat) throw new HttpError(400, "Isi berat hasil timbang");
+
+  await tx(async (c) => {
+    const own = await c.query("select pengepul_id from orders where id = $1", [id]);
+    if (!own.rowCount) throw new HttpError(404, "Order tidak ditemukan");
+    if (own.rows[0].pengepul_id !== req.user.id) throw new HttpError(403, "Bukan order Anda");
+    await c.query("select terima_setoran($1, $2)", [id, berat]);
+  });
+
+  const { rows } = await q(`${orderSelect} where o.id = $1`, [id]);
+  res.json({ ok: true, order: rows[0] });
+}));
+
+app.post("/api/orders/:id/tolak", auth("pengepul"), wrap(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) throw new HttpError(400, "ID tidak valid");
+  const r = await q(
+    `update orders set status = 'Ditolak'
+     where id = $1 and pengepul_id = $2 and status = 'Menunggu'
+     returning id`,
+    [id, req.user.id]
+  );
+  if (!r.rowCount) throw new HttpError(404, "Order tidak ditemukan atau sudah diproses");
+  res.json({ ok: true });
+}));
+
+// Pengumpul memberi bintang 1–5 pada order selesai
+app.post("/api/orders/:id/rating", auth("pengumpul"), wrap(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const n = parseInt(req.body.bintang, 10);
+  if (!Number.isInteger(id)) throw new HttpError(400, "ID tidak valid");
+  if (!(n >= 1 && n <= 5)) throw new HttpError(400, "Bintang harus 1 sampai 5");
+  const r = await q(
+    `update orders set rating = $3
+     where id = $1 and pengumpul_id = $2 and status = 'Selesai' and rating is null
+     returning id`,
+    [id, req.user.id, n]
+  );
+  if (!r.rowCount) throw new HttpError(400, "Order belum selesai atau sudah dinilai");
+  res.json({ ok: true });
+}));
+
+/* =====================================================================
+ * SALDO & PENARIKAN
+ * ===================================================================== */
+app.post("/api/penarikan", auth("pengumpul"), wrap(async (req, res) => {
+  const n = Math.round(Number(req.body.nominal));
+  if (!Number.isFinite(n) || n < 10000) throw new HttpError(400, "Minimal penarikan Rp10.000");
+  await q("select tarik_saldo($1, $2)", [req.user.id, n]);
+  const { rows } = await q("select saldo, bank from users where id = $1", [req.user.id]);
+  res.status(201).json({ ok: true, saldo: rows[0].saldo, bank: rows[0].bank, nominal: n });
+}));
+
+app.get("/api/penarikan", auth("pengumpul"), wrap(async (req, res) => {
+  const { rows } = await q(
+    `select id, bank, nominal, dibuat from penarikan where user_id = $1 order by id desc`,
+    [req.user.id]
+  );
+  res.json({ penarikan: rows });
+}));
+
+/* =====================================================================
+ * LAPORAN & BUKU BESAR
+ * ===================================================================== */
+app.get("/api/laporan", auth(), wrap(async (req, res) => {
+  const pg = req.user.role === "pengumpul";
+  const col = pg ? "o.pengumpul_id" : "o.pengepul_id";
+
+  const [sum, cnt, per] = await Promise.all([
+    q(
+      `select coalesce(sum(o.berat_final), 0) as kg,
+              count(*)::int                    as selesai,
+              coalesce(sum(o.total - ${pg ? "o.ongkir" : "0"}), 0) as rupiah
+       from orders o where ${col} = $1 and o.status = 'Selesai'`,
+      [req.user.id]
+    ),
+    q(
+      `select count(*) filter (where status = 'Menunggu')::int as menunggu,
+              count(*) filter (where status = 'Ditolak')::int  as ditolak
+       from orders o where ${col} = $1`,
+      [req.user.id]
+    ),
+    q(
+      `select j.id as jenis_id, j.nama as jenis, j.ikon,
+              sum(o.berat_final) as kg, sum(o.total) as rupiah
+       from orders o join jenis_sampah j on j.id = o.jenis_id
+       where ${col} = $1 and o.status = 'Selesai'
+       group by j.id, j.nama, j.ikon
+       order by j.id`,
+      [req.user.id]
+    ),
+  ]);
+
+  res.json({ ringkasan: { ...sum.rows[0], ...cnt.rows[0] }, per_jenis: per.rows });
+}));
+
+const AKUN = {
+  Persediaan: { nama: "Persediaan Sampah", kode: "1-101", normal: "D" },
+  Kas: { nama: "Kas", kode: "1-100", normal: "D" },
+  Jemput: { nama: "Pendapatan Jasa Jemput", kode: "4-101", normal: "K" },
+};
+
+// GET /api/buku-besar?akun=Persediaan|Kas|Jemput
+app.get("/api/buku-besar", auth("pengepul"), wrap(async (req, res) => {
+  const akun = AKUN[req.query.akun] ? req.query.akun : "Persediaan";
+  const { rows } = await q(
+    `select akun, tanggal, bukti, keterangan, debit, kredit
+     from v_buku_besar where pengepul_id = $1
+     order by tanggal, bukti`,
+    [req.user.id]
+  );
+
+  let td = 0, tk = 0;
+  rows.forEach((r) => { td += r.debit; tk += r.kredit; });
+
+  const meta = AKUN[akun];
+  let saldo = 0, sd = 0, sk = 0;
+  const baris = rows
+    .filter((r) => r.akun === akun)
+    .map((r) => {
+      sd += r.debit;
+      sk += r.kredit;
+      saldo = meta.normal === "D" ? saldo + r.debit - r.kredit : saldo + r.kredit - r.debit;
+      return { ...r, saldo };
+    });
+
+  res.json({
+    akun: { kode: akun, ...meta },
+    baris,
+    total: { debit: sd, kredit: sk, saldo },
+    seluruh_akun: { debit: td, kredit: tk, seimbang: Math.abs(td - tk) < 1 },
+  });
+}));
+
+/* =====================================================================
+ * 404 & PENANGANAN ERROR
+ * ===================================================================== */
+app.use("/api", (req, res) => res.status(404).json({ error: "Endpoint tidak ditemukan" }));
+
+// SPA fallback: selain /api, kembalikan index.html
+app.get("*", (req, res, next) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"), (err) => err && next());
+});
+
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+
+  // Pesan dari RAISE EXCEPTION di fungsi SQL aman ditampilkan ke pengguna
+  if (err.code === "P0001") return res.status(400).json({ error: err.message });
+  if (err.code === "23505") return res.status(409).json({ error: "Email sudah terdaftar" });
+  if (["23514", "23502", "23503", "22P02"].includes(err.code))
+    return res.status(400).json({ error: "Data tidak valid" });
+  if (err.type === "entity.parse.failed") return res.status(400).json({ error: "JSON tidak valid" });
+
+  console.error(err);
+  res.status(500).json({ error: "Terjadi kesalahan pada server" });
+});
+
+/* ---------- Start & shutdown ---------- */
+const server = app.listen(PORT, () => {
+  console.log(`ECO-TING berjalan di http://localhost:${PORT}`);
+});
+
+async function shutdown() {
+  console.log("Menutup server...");
+  server.close(async () => {
+    await pool.end().catch(() => {});
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
