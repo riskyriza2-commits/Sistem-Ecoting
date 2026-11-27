@@ -1,0 +1,17 @@
+# Dependensi (dipasang ulang otomatis lewat npm install)
+node_modules/
+
+# Rahasia: JANGAN diunggah
+.env
+.env.*
+!.env.example
+
+# Log dan file sistem
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
